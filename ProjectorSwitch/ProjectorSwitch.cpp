@@ -68,16 +68,31 @@ namespace
 		return MulDiv(value, static_cast<int>(CurrentDpi), BaseDpi);
 	}
 
-	std::wstring& GetCurrentFolder()
+	/// <summary>
+	/// Returns the folder containing ProjectorSwitch.exe (independent of the working directory,
+	/// which varies with how the app is launched, e.g. from Visual Studio or a shortcut).
+	/// Falls back to the current directory if the module path cannot be retrieved.
+	/// </summary>
+	std::filesystem::path GetExeFolder()
 	{
-		static std::wstring currentFolder;
-		if (currentFolder.empty())
+		std::wstring buffer(MAX_PATH, L'\0');
+		for (;;)
 		{
-			wchar_t buffer[MAX_PATH];
-			GetCurrentDirectoryW(MAX_PATH, buffer);
-			currentFolder = buffer;
+			const DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+			if (len == 0)
+			{
+				return std::filesystem::current_path();
+			}
+
+			if (len < buffer.size())
+			{
+				buffer.resize(len);
+				return std::filesystem::path(buffer).parent_path();
+			}
+
+			// Path was truncated; grow the buffer and retry.
+			buffer.resize(buffer.size() * 2);
 		}
-		return currentFolder;
 	}
 
 	std::vector<std::wstring> GetArgs()
@@ -718,8 +733,7 @@ int APIENTRY wWinMain(
 	// SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
 
 	// Initialize logger as early as possible
-	const std::filesystem::path base = GetCurrentFolder();
-	Logger::Init(L"ProjectorSwitch", base / L"Logs");
+	Logger::Init(L"ProjectorSwitch", GetExeFolder() / L"Logs");
 	LOG_INFO(L"Starting ProjectorSwitch");
 	ZoomService::LogZoomTopLevelWindows(L"startup");
 
