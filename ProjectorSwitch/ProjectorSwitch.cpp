@@ -721,6 +721,7 @@ int APIENTRY wWinMain(
 	const std::filesystem::path base = GetCurrentFolder();
 	Logger::Init(L"ProjectorSwitch", base / L"Logs");
 	LOG_INFO(L"Starting ProjectorSwitch");
+	ZoomService::LogZoomTopLevelWindows(L"startup");
 
 	if (!CmdOptions.Unknown.empty())
 	{
@@ -755,7 +756,11 @@ int APIENTRY wWinMain(
 		{
 			LOG_INFO(L"Headless --toggle requested");
 			const std::unique_ptr<ZoomService> zs(new ZoomService(new AutomationService(), new ProcessesService()));
-			zs->Toggle();
+			const DisplayWindowResult result = zs->Toggle();
+			if (!result.ErrorMessage.empty())
+			{
+				LOG_WARN(L"Toggle failed: %ls", result.ErrorMessage.c_str());
+			}
 		}
 
 		LOG_INFO(L"Headless run complete");

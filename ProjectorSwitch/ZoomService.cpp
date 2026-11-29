@@ -6,11 +6,174 @@
 #include "MonitorService.h"
 #include "AutomationConditionWrapper.h"
 #include "VariantWrapper.h"
+#include "Logger.h"
+#include <TlHelp32.h>
+#include <vector>
+#include <algorithm>
 
 namespace
 {
 	// ReSharper disable once CppVariableCanBeMadeConstexpr
 	const std::wstring ZoomProcessName = L"Zoom.exe";  // NOLINT(bugprone-throwing-static-initialization)
+
+	constexpr const wchar_t* ExpectedMediaWindowName = L"Zoom Meeting";
+	constexpr const wchar_t* ExpectedMediaWindowClass = L"ConfMultiTabContentWndClass";
+
+	/// Returns L"yes", L"no", or L"unknown (error N)" describing whether the process is elevated.
+	std::wstring DescribeElevation(const HANDLE process)
+	{
+		HANDLE token = nullptr;
+		if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+		{
+			return L"unknown (error " + std::to_wstring(GetLastError()) + L")";
+		}
+
+		const CHandle tokenHandle(token);
+		TOKEN_ELEVATION elevation{};
+		DWORD size = 0;
+		if (!GetTokenInformation(tokenHandle, TokenElevation, &elevation, sizeof(elevation), &size))
+		{
+			return L"unknown (error " + std::to_wstring(GetLastError()) + L")";
+		}
+
+		return elevation.TokenIsElevated ? L"yes" : L"no";
+	}
+
+	std::vector<DWORD> GetProcessIdsByName(const std::wstring& name)
+	{
+		std::vector<DWORD> result;
+
+		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snapshot == INVALID_HANDLE_VALUE)
+		{
+			return result;
+		}
+
+		const CHandle snapshotHandle(snapshot);
+		PROCESSENTRY32 process{};
+		process.dwSize = sizeof(process);
+
+		if (Process32First(snapshotHandle, &process))
+		{
+			do
+			{
+				if (_wcsicmp(process.szExeFile, name.c_str()) == 0)
+				{
+					result.push_back(process.th32ProcessID);
+				}
+			} while (Process32Next(snapshotHandle, &process));
+		}
+
+		return result;
+	}
+
+	struct EnumZoomWindowsContext
+	{
+		const std::vector<DWORD>* ZoomPids;
+		int WindowCount;
+		int MatchCount;
+		int HiddenSkipped;
+	};
+
+	BOOL CALLBACK EnumZoomWindowsProc(const HWND hwnd, const LPARAM lParam)
+	{
+		auto* ctx = reinterpret_cast<EnumZoomWindowsContext*>(lParam);  // NOLINT(performance-no-int-to-ptr)
+
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hwnd, &pid);
+		if (std::find(ctx->ZoomPids->begin(), ctx->ZoomPids->end(), pid) == ctx->ZoomPids->end())
+		{
+			return TRUE;
+		}
+
+		wchar_t className[256]{};
+		GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
+
+		wchar_t title[512]{};
+		GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+
+		const bool visible = IsWindowVisible(hwnd) != FALSE;
+
+		// Zoom creates dozens of hidden helper windows (IME, GDI+, message-only etc.). Keep the log
+		// readable by listing only visible windows, plus any "Conf*" class (Zoom's meeting windows)
+		// even when hidden.
+		if (!visible && wcsstr(className, L"Conf") == nullptr)
+		{
+			++ctx->HiddenSkipped;
+			return TRUE;
+		}
+
+		DWORD cloaked = 0;
+		DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+
+		RECT rect{};
+		GetWindowRect(hwnd, &rect);
+
+		const bool classMatch = wcscmp(className, ExpectedMediaWindowClass) == 0;
+		const bool nameMatch = wcscmp(title, ExpectedMediaWindowName) == 0;
+		if (classMatch && nameMatch)
+		{
+			++ctx->MatchCount;
+		}
+
+		++ctx->WindowCount;
+
+		LOG_INFO(L"  Zoom window hwnd=0x%p pid=%lu visible=%d cloaked=%lu iconic=%d rect=[%ld,%ld,%ld,%ld] class='%ls' title='%ls'%ls",
+			hwnd, pid, visible ? 1 : 0, cloaked, IsIconic(hwnd) ? 1 : 0,
+			rect.left, rect.top, rect.right, rect.bottom,
+			className, title,
+			classMatch && nameMatch ? L" <-- MATCH" : (classMatch ? L" <-- class matches, title differs" : L""));
+
+		return TRUE;
+	}
+}
+
+/// <summary>
+/// Logs every top-level window owned by a Zoom process, together with elevation details
+/// for this process and each Zoom process. Used to diagnose "No Zoom meeting in progress"
+/// on systems where the window name/class differ (e.g. localised Zoom UI or a new Zoom build).
+/// </summary>
+/// <param name="reason">Short description of why the diagnostic is being logged.</param>
+void ZoomService::LogZoomTopLevelWindows(const wchar_t* reason)
+{
+	LOG_INFO(L"Zoom window diagnostics (%ls). Looking for class='%ls' title='%ls'. UI language=0x%04X",
+		reason, ExpectedMediaWindowClass, ExpectedMediaWindowName, GetUserDefaultUILanguage());
+
+	LOG_INFO(L"  ProjectorSwitch elevated: %ls", DescribeElevation(GetCurrentProcess()).c_str());
+
+	const std::vector<DWORD> zoomPids = GetProcessIdsByName(ZoomProcessName);
+	if (zoomPids.empty())
+	{
+		LOG_INFO(L"  No %ls processes found", ZoomProcessName.c_str());
+		return;
+	}
+
+	for (const DWORD pid : zoomPids)
+	{
+		const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+		if (process == nullptr)
+		{
+			LOG_INFO(L"  Zoom pid=%lu: OpenProcess failed (error %lu)", pid, GetLastError());
+			continue;
+		}
+
+		const CHandle processHandle(process);
+
+		wchar_t path[MAX_PATH]{};
+		DWORD pathLen = static_cast<DWORD>(std::size(path));
+		if (!QueryFullProcessImageNameW(processHandle, 0, path, &pathLen))
+		{
+			path[0] = L'\0';
+		}
+
+		LOG_INFO(L"  Zoom pid=%lu elevated=%ls path='%ls'", pid, DescribeElevation(processHandle).c_str(), path);
+	}
+
+	EnumZoomWindowsContext ctx{ &zoomPids, 0, 0, 0 };
+	EnumWindows(EnumZoomWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+
+	LOG_INFO(L"  %d Zoom top-level window(s) listed (%d hidden helper windows skipped), %d matching expected class and title",
+		ctx.WindowCount, ctx.HiddenSkipped, ctx.MatchCount);
 }
 
 /// <summary>
@@ -508,6 +671,8 @@ FindWindowsResult ZoomService::FindMediaWindow()
 		// ambiguous candidates).
 		result.BespokeErrorMsg = locateError.empty() ? L"No Zoom meeting in progress." : locateError;
 		OutputDebugString(L"Could not get Zoom window!\n");
+		LOG_WARN(L"Could not locate Zoom media window: %ls", result.BespokeErrorMsg.c_str());
+		LogZoomTopLevelWindows(L"media window not found");
 	}
 
 	return result;
@@ -532,14 +697,14 @@ IUIAutomationElement* ZoomService::LocateZoomMediaWindow(std::wstring& errorMsg)
 	IUIAutomation* pAutomation = automationService_->GetAutomationInterface();
 
 	VariantWrapper varName;
-	varName.SetString(L"Zoom Meeting");
+	varName.SetString(ExpectedMediaWindowName);
 
 	IUIAutomationCondition* nameCondition;
 	pAutomation->CreatePropertyCondition(UIA_NamePropertyId, *varName, &nameCondition);
 	AutomationConditionWrapper nameConditionWrapper(nameCondition);
 
 	VariantWrapper varClassName;
-	varClassName.SetString(L"ConfMultiTabContentWndClass");
+	varClassName.SetString(ExpectedMediaWindowClass);
 
 	IUIAutomationCondition* classNameCondition;
 	pAutomation->CreatePropertyCondition(UIA_ClassNamePropertyId, *varClassName, &classNameCondition);

@@ -12,6 +12,10 @@ public:
 
 	DisplayWindowResult Toggle();
 
+	// Logs every top-level window owned by a Zoom process (class, title, visibility),
+	// plus elevation info, to help diagnose why the media window cannot be found.
+	static void LogZoomTopLevelWindows(const wchar_t* reason);
+
 private:
 	RECT mediaWindowOriginalPosition_;
 	bool mediaWindowWasMinimized_;
