@@ -3,6 +3,7 @@
 #include "FindWindowsResult.h"
 #include "ProcessesService.h"
 #include "DisplayWindowResult.h"
+#include <vector>
 
 class ZoomService  // NOLINT(cppcoreguidelines-special-member-functions)
 {
@@ -33,7 +34,7 @@ private:
 	static void InternalDisplay(HWND windowHandle, RECT targetRect);
 	static void ForceZoomWindowForeground(const HWND windowHandle);
 	static IUIAutomationElement* IdentifyFromMultipleCandidates(
-		IUIAutomationElementArray* foundElements, int elementCount, IUIAutomation* pAutomation,
+		const std::vector<IUIAutomationElement*>& candidates, IUIAutomation* pAutomation,
 		std::wstring& errorMsg);
 };
 

@@ -19,6 +19,13 @@ namespace
 	constexpr const wchar_t* ExpectedMediaWindowName = L"Zoom Meeting";
 	constexpr const wchar_t* ExpectedMediaWindowClass = L"ConfMultiTabContentWndClass";
 
+	/// Zoom's meeting window title starts with "Zoom Meeting" but may carry a suffix
+	/// in some states (e.g. "Zoom Meeting Info" after "Leave computer audio").
+	bool IsMediaWindowTitle(const wchar_t* title)
+	{
+		return title != nullptr && wcsncmp(title, ExpectedMediaWindowName, wcslen(ExpectedMediaWindowName)) == 0;
+	}
+
 	/// Returns L"yes", L"no", or L"unknown (error N)" describing whether the process is elevated.
 	std::wstring DescribeElevation(const HANDLE process)
 	{
@@ -110,7 +117,7 @@ namespace
 		GetWindowRect(hwnd, &rect);
 
 		const bool classMatch = wcscmp(className, ExpectedMediaWindowClass) == 0;
-		const bool nameMatch = wcscmp(title, ExpectedMediaWindowName) == 0;
+		const bool nameMatch = IsMediaWindowTitle(title);
 		if (classMatch && nameMatch)
 		{
 			++ctx->MatchCount;
@@ -136,7 +143,7 @@ namespace
 /// <param name="reason">Short description of why the diagnostic is being logged.</param>
 void ZoomService::LogZoomTopLevelWindows(const wchar_t* reason)
 {
-	LOG_INFO(L"Zoom window diagnostics (%ls). Looking for class='%ls' title='%ls'. UI language=0x%04X",
+	LOG_INFO(L"Zoom window diagnostics (%ls). Looking for class='%ls' title starting '%ls'. UI language=0x%04X",
 		reason, ExpectedMediaWindowClass, ExpectedMediaWindowName, GetUserDefaultUILanguage());
 
 	LOG_INFO(L"  ProjectorSwitch elevated: %ls", DescribeElevation(GetCurrentProcess()).c_str());
@@ -679,8 +686,8 @@ FindWindowsResult ZoomService::FindMediaWindow()
 }
 
 /// <summary>
-/// Attempts to locate the Zoom media window by finding all windows with matching name/class
-/// and identifying the main window by the presence of "MeetingTopBarInfoButton".
+/// Attempts to locate the Zoom media window by finding all top-level windows with the expected
+/// class whose title starts with "Zoom Meeting", then identifying the media window among them.
 /// </summary>
 /// <param name="errorMsg">Receives a description of why the window could not be found, if applicable.</param>
 /// <returns>An IUIAutomationElement representing the Zoom media window, or nullptr if not found.</returns>
@@ -691,17 +698,10 @@ IUIAutomationElement* ZoomService::LocateZoomMediaWindow(std::wstring& errorMsg)
 		return nullptr;
 	}
 
-	// Find the Zoom media window by searching for the specific class name and name.
-	// The class name and name may vary based on the Zoom version and configuration!
+	// Find the Zoom media window by searching for the specific class name, then filtering by title.
+	// The class name and title may vary based on the Zoom version and configuration!
 
 	IUIAutomation* pAutomation = automationService_->GetAutomationInterface();
-
-	VariantWrapper varName;
-	varName.SetString(ExpectedMediaWindowName);
-
-	IUIAutomationCondition* nameCondition;
-	pAutomation->CreatePropertyCondition(UIA_NamePropertyId, *varName, &nameCondition);
-	AutomationConditionWrapper nameConditionWrapper(nameCondition);
 
 	VariantWrapper varClassName;
 	varClassName.SetString(ExpectedMediaWindowClass);
@@ -710,17 +710,10 @@ IUIAutomationElement* ZoomService::LocateZoomMediaWindow(std::wstring& errorMsg)
 	pAutomation->CreatePropertyCondition(UIA_ClassNamePropertyId, *varClassName, &classNameCondition);
 	AutomationConditionWrapper classNameConditionWrapper(classNameCondition);
 
-	IUIAutomationCondition* andCondition;
-	pAutomation->CreateAndCondition(
-		nameConditionWrapper.GetCondition(),
-		classNameConditionWrapper.GetCondition(),
-		&andCondition);
-	AutomationConditionWrapper andConditionWrapper(andCondition);
-
-	// get all desktop child windows matching the name/class condition - there may 
-	// be multiple, we will identify the correct one in a moment
+	// get all desktop child windows matching the class condition - there may be several
+	// (including hidden "Zoom Workplace" windows when no meeting is running)
 	IUIAutomationElementArray* foundElements = nullptr;
-	const HRESULT hrFindAll = cachedDesktopWindow_->FindAll(TreeScope_Children, andConditionWrapper.GetCondition(), &foundElements);
+	const HRESULT hrFindAll = cachedDesktopWindow_->FindAll(TreeScope_Children, classNameConditionWrapper.GetCondition(), &foundElements);
 
 	if (FAILED(hrFindAll) || foundElements == nullptr)
 	{
@@ -732,34 +725,66 @@ IUIAutomationElement* ZoomService::LocateZoomMediaWindow(std::wstring& errorMsg)
 	int elementCount = 0;
 	foundElements->get_Length(&elementCount);
 
-	if (elementCount == 0)
+	// Keep only windows whose title starts with "Zoom Meeting". Zoom changes the title in some
+	// states, e.g. to "Zoom Meeting Info" after "Leave computer audio", so an exact match fails.
+	std::vector<IUIAutomationElement*> candidates;
+	for (int i = 0; i < elementCount; ++i)
 	{
-		foundElements->Release();
+		IUIAutomationElement* element = nullptr;
+		if (FAILED(foundElements->GetElement(i, &element)) || element == nullptr)
+		{
+			continue;
+		}
+
+		BSTR name = nullptr;
+		const bool titleMatches = SUCCEEDED(element->get_CurrentName(&name)) && IsMediaWindowTitle(name);
+		SysFreeString(name);
+
+		if (titleMatches)
+		{
+			candidates.push_back(element);
+		}
+		else
+		{
+			element->Release();
+		}
+	}
+
+	foundElements->Release();
+
+	IUIAutomationElement* result = nullptr;
+
+	if (candidates.empty())
+	{
 		// No matching windows — leave errorMsg empty so the caller can set the right message
 		// based on whether Zoom processes were found (no meeting) or not (not running).
-		return nullptr;
 	}
-
-	// If only one window found, assume it's the media window
-	if (elementCount == 1)
+	else if (candidates.size() == 1)
 	{
-		IUIAutomationElement* singleElement = nullptr;
-		foundElements->GetElement(0, &singleElement);
-		foundElements->Release();
-		return singleElement;
+		// If only one window found, assume it's the media window
+		result = candidates[0];
+		result->AddRef();
+	}
+	else
+	{
+		// Multiple windows found - need to identify which is the main window
+		result = IdentifyFromMultipleCandidates(candidates, pAutomation, errorMsg);
 	}
 
-	// Multiple windows found - need to identify which is the main window
-	IUIAutomationElement* identifiedWindow = IdentifyFromMultipleCandidates(foundElements, elementCount, pAutomation, errorMsg);
-	foundElements->Release();
-	return identifiedWindow;
+	for (IUIAutomationElement* candidate : candidates)
+	{
+		candidate->Release();
+	}
+
+	return result;
 }
 
 // we have found multiple windows matching the name/class, so we need to identify which one is the media window.
 // We choose the window which has a single "Zoom Video Container" descendant, as the main window has a "Gallery Video" pane
 // instead of a "Zoom Video Container" descendant when the meeting is in gallery view and there is more than 1 participant.
+// The candidates remain owned by the caller; the returned element (if any) carries its own reference.
 IUIAutomationElement* ZoomService::IdentifyFromMultipleCandidates(
-	IUIAutomationElementArray* foundElements, int elementCount, IUIAutomation* pAutomation,
+	const std::vector<IUIAutomationElement*>& candidates, IUIAutomation* pAutomation,
 	std::wstring& errorMsg)
 {
 	VariantWrapper varVideoContainerClass;
@@ -771,14 +796,8 @@ IUIAutomationElement* ZoomService::IdentifyFromMultipleCandidates(
 
 	IUIAutomationElement* mediaWindow = nullptr;
 
-	for (int i = 0; i < elementCount; ++i)
+	for (IUIAutomationElement* currentElement : candidates)
 	{
-		IUIAutomationElement* currentElement = nullptr;
-		if (FAILED(foundElements->GetElement(i, &currentElement)) || currentElement == nullptr)
-		{
-			continue;
-		}
-
 		IUIAutomationElementArray* containers = nullptr;
 		int containerCount = 0;
 		const HRESULT hr = currentElement->FindAll(
@@ -797,23 +816,19 @@ IUIAutomationElement* ZoomService::IdentifyFromMultipleCandidates(
 				// More than one candidate has exactly one video container. This is likely because there is only 1 person on the conference.
 				// In this case, the main window and the settings window are indistinguishable by our criteria, so we cannot reliably identify
 				// the media window.
-				mediaWindow->Release();
-				currentElement->Release();
 				errorMsg = L"Only one person on conference.";
 				return nullptr;
 			}
 			mediaWindow = currentElement;
-		}
-		else
-		{
-			currentElement->Release();
 		}
 	}
 
 	if (mediaWindow == nullptr)
 	{
 		errorMsg = L"Could not identify Zoom media window.";
+		return nullptr;
 	}
 
+	mediaWindow->AddRef();
 	return mediaWindow;
 }
